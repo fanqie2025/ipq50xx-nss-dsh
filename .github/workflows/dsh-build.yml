@@ -1,0 +1,79 @@
+name: dsh-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: 'target device suffix (e.g. cmcc_mr3000d-ci)'
+        default: 'cmcc_mr3000d-ci'
+        required: true
+      group:
+        description: 'std | 256m'
+        default: 'std'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ccache ecj fastjar file g++ gawk gettext git \
+            libelf-dev libncurses-dev libssl-dev python3 python3-setuptools rsync subversion \
+            swig time unzip wget bison flex texinfo zlib1g-dev cpio bzip2
+
+      - name: Prepare custom overlay
+        run: |
+          set -euo pipefail
+          # uci-defaults 必须是可执行，Contents API 提交的文件没有 +x
+          if [ -d files/etc/uci-defaults ]; then chmod +x files/etc/uci-defaults/* || true; fi
+          ls -l files/etc/uci-defaults 2>/dev/null || true
+
+      - name: Feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Assemble .config (single board)
+        run: |
+          set -euo pipefail
+          CI=.github/ci/ipq50xx
+          cat "$CI/common.config" "$CI/${{ inputs.group }}.config" > .config
+          grep -vE '^CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_[a-z0-9_-]+=y$' .config > .config.tmp
+          echo "CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_${{ inputs.device }}=y" >> .config.tmp
+          mv .config.tmp .config
+          make defconfig
+          echo '--- boards selected:'
+          grep -E '^CONFIG_TARGET_DEVICE_.*=y$' .config
+
+      - name: Download sources
+        run: |
+          make download -j8 || make download -j8 || make download -j1 V=s
+
+      - name: Build image
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Show output
+        run: |
+          ls -la bin/targets/qualcommax/ipq50xx/ || true
+          find bin/targets/qualcommax/ipq50xx -name '*${{ inputs.device }}*' -printf '%f %s\n' || true
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.device }}-${{ inputs.group }}
+          path: |
+            bin/targets/qualcommax/ipq50xx/*${{ inputs.device }}*
+            bin/targets/qualcommax/ipq50xx/sha256sums
+          if-no-files-found: error
